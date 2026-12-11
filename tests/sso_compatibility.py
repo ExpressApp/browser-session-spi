@@ -91,13 +91,37 @@ def check_sso(base, certificate, admin_password):
         return expect(request(method, path, headers=admin_headers, **options), status)
 
     admin("POST", "/admin/realms", 201, json={"realm": "sso-it", "enabled": True, "sslRequired": "all"})
+    clients = {}
     for client_id, allowed in ((client, "true"), (other_client, "false")):
-        admin("POST", admin_realm + "/clients", 201, json={
+        created = admin("POST", admin_realm + "/clients", 201, json={
             "clientId": client_id, "enabled": True, "protocol": "openid-connect", "secret": secret,
             "clientAuthenticatorType": "client-secret", "publicClient": False, "standardFlowEnabled": True,
             "directAccessGrantsEnabled": True, "serviceAccountsEnabled": True, "redirectUris": [redirect_uri],
             "webOrigins": [origin], "attributes": {"browser-session.enabled": allowed},
+            "defaultClientScopes": [],
         })
+        clients[client_id] = admin_realm + "/clients/" + created.headers["Location"].rsplit("/", 1)[-1]
+
+    # These are the same provider metadata and configuration endpoints used by the Admin Console.
+    mapper_type = "browser-session-sso-token-validation"
+    server_info = admin("GET", "/admin/serverinfo", 200).json()
+    policy_type = next(m for m in server_info["protocolMapperTypes"]["openid-connect"] if m["id"] == mapper_type)
+    assert {p["name"] for p in policy_type["properties"]} == {"expected.audience", "expected.azp"}
+    policy = {"name": "SSO token validation", "protocol": "openid-connect", "protocolMapper": mapper_type,
+              "config": {"expected.audience": "bootstrap", "expected.azp": client}}
+    policy_path = clients[client] + "/protocol-mappers/models"
+
+    bootstrap_scope = admin("POST", admin_realm + "/client-scopes", 201, json={
+        "name": "sso-bootstrap", "protocol": "openid-connect",
+        "attributes": {"include.in.token.scope": "true"},
+    }).headers["Location"].rsplit("/", 1)[-1]
+    scope_path = admin_realm + "/client-scopes/" + bootstrap_scope
+    admin("POST", scope_path + "/protocol-mappers/models", 201, json={
+        "name": "Bootstrap audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+        "config": {"included.custom.audience": "bootstrap", "access.token.claim": "true", "id.token.claim": "false"},
+    })
+    for client_path in clients.values():
+        admin("PUT", client_path + "/optional-client-scopes/" + bootstrap_scope, 204)
     user = admin("POST", admin_realm + "/users", 201, json={
         "username": "sso-user", "enabled": True, "firstName": "Sso", "lastName": "Test", "email": "sso@example.test",
         "credentials": [{"type": "password", "value": password, "temporary": False}],
@@ -107,7 +131,8 @@ def check_sso(base, certificate, admin_password):
     def issue(client_id=client, grant_type="password", headers=None, **fields):
         form = {"grant_type": grant_type, "client_id": client_id, "client_secret": secret, **fields}
         if grant_type == "password":
-            form.update(username="sso-user", password=password, scope="openid")
+            form.update(username="sso-user", password=password)
+            form.setdefault("scope", "openid sso-bootstrap")
         return expect(request("POST", oidc + "/token", data=form, headers=headers), 200).json()
 
     def init(token, *, client_id=client, token_type="Bearer", auth="post", key=None, **fields):
@@ -130,7 +155,7 @@ def check_sso(base, certificate, admin_password):
 
     def authorize(browser, headers=None):
         redirect = expect(request("GET", oidc + "/auth", browser=browser, params={
-            "client_id": client, "response_type": "code", "scope": "openid", "prompt": "none",
+            "client_id": client, "response_type": "code", "scope": "openid sso-bootstrap", "prompt": "none",
             "redirect_uri": redirect_uri, "state": state,
         }), 302)
         code = parse_qs(urlparse(redirect.headers["Location"]).query)["code"][0]
@@ -139,6 +164,40 @@ def check_sso(base, certificate, admin_password):
     original = issue()
     token = original["access_token"]
     other_token = issue(other_client)["access_token"]
+    # A valid token is unusable until an administrator explicitly configures the verifier.
+    expect(init(token), 401, "invalid_token")
+    for invalid in ({}, {"expected.audience": "bootstrap"},
+                    {"expected.audience": " ", "expected.azp": client},
+                    {"expected.audience": "bootstrap", "expected.azp": " "}):
+        admin("POST", policy_path, 400, json={**policy, "config": invalid})
+    admin("POST", scope_path + "/protocol-mappers/models", 400, json=policy)
+    policy_id = admin("POST", policy_path, 201, json=policy).headers["Location"].rsplit("/", 1)[-1]
+    admin("POST", policy_path, 400, json={**policy, "name": "Duplicate policy"})
+
+    def configure_policy(audience="bootstrap", azp=client):
+        admin("PUT", policy_path + "/" + policy_id, 204, json={
+            **policy, "id": policy_id, "config": {"expected.audience": audience, "expected.azp": azp},
+        })
+
+    expect(init(issue(scope="openid")["access_token"]), 401, "invalid_token")
+    for config in ({"audience": "other"}, {"azp": other_client}):
+        configure_policy(**config)
+        expect(init(token), 401, "invalid_token")
+    configure_policy()
+
+    # Both endpoints must read current policy, including changes after a challenge was issued.
+    for config in ({"audience": "other"}, {"azp": other_client}):
+        pending = expect(init(token), 200).json()
+        configure_policy(**config)
+        expect(exchange(token, pending), 401, "invalid_token")
+        configure_policy()
+        expect(exchange(token, pending), 200)
+    pending = expect(init(token), 200).json()
+    admin("DELETE", policy_path + "/" + policy_id, 204)
+    expect(init(token), 401, "invalid_token")
+    expect(exchange(token, pending), 401, "invalid_token")
+    policy_id = admin("POST", policy_path, 201, json=policy).headers["Location"].rsplit("/", 1)[-1]
+
     expect(init(token, auth="mixed"), 400, "invalid_request")
     expect(init(token, client_secret="wrong"), 401, "invalid_client")
     expect(init(other_token, client_id=other_client), 403, "unauthorized_client")
@@ -266,7 +325,7 @@ def run(distribution, artifact, scratch):
             log.seek(0)
             print(log.read())
             raise
-    print(f"Keycloak {version}: client authentication, browser SSO, CORS, DPoP, replay, TTL and logout passed")
+    print(f"Keycloak {version}: admin aud/azp policy, client authentication, browser SSO, CORS, DPoP, replay, TTL and logout passed")
 
 
 if __name__ == "__main__":

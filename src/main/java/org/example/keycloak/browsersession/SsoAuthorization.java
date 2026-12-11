@@ -57,6 +57,7 @@ final class SsoAuthorization {
                 || !type.equalsIgnoreCase(token.getType()) || !client.getClientId().equals(token.getIssuedFor())) {
             throw new VerificationException("Invalid access token");
         }
+        SsoTokenPolicy.forClient(client).verify(token);
 
         TokenVerifier.createWithoutSignature(token).withChecks(
                 TokenVerifier.IS_ACTIVE,
