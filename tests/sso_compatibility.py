@@ -92,12 +92,12 @@ def check_sso(base, certificate, admin_password):
 
     admin("POST", "/admin/realms", 201, json={"realm": "sso-it", "enabled": True, "sslRequired": "all"})
     clients = {}
-    for client_id, allowed in ((client, "true"), (other_client, "false")):
+    for client_id in (client, other_client):
         created = admin("POST", admin_realm + "/clients", 201, json={
             "clientId": client_id, "enabled": True, "protocol": "openid-connect", "secret": secret,
             "clientAuthenticatorType": "client-secret", "publicClient": False, "standardFlowEnabled": True,
             "directAccessGrantsEnabled": True, "serviceAccountsEnabled": True, "redirectUris": [redirect_uri],
-            "webOrigins": [origin], "attributes": {"browser-session.enabled": allowed},
+            "webOrigins": [origin], "attributes": {"browser-session.enabled": "true"} if client_id == client else {},
             "defaultClientScopes": [],
         })
         clients[client_id] = admin_realm + "/clients/" + created.headers["Location"].rsplit("/", 1)[-1]
@@ -106,7 +106,10 @@ def check_sso(base, certificate, admin_password):
     mapper_type = "browser-session-sso-token-validation"
     server_info = admin("GET", "/admin/serverinfo", 200).json()
     policy_type = next(m for m in server_info["protocolMapperTypes"]["openid-connect"] if m["id"] == mapper_type)
-    assert {p["name"] for p in policy_type["properties"]} == {"expected.audience", "expected.azp"}
+    properties = {p["name"]: p for p in policy_type["properties"]}
+    assert set(properties) == {"browser-session.enabled", "expected.audience", "expected.azp"}
+    assert properties["browser-session.enabled"]["type"] == "boolean"
+    assert properties["browser-session.enabled"]["defaultValue"] is False
     policy = {"name": "SSO token validation", "protocol": "openid-connect", "protocolMapper": mapper_type,
               "config": {"expected.audience": "bootstrap", "expected.azp": client}}
     policy_path = clients[client] + "/protocol-mappers/models"
@@ -168,15 +171,19 @@ def check_sso(base, certificate, admin_password):
     expect(init(token), 401, "invalid_token")
     for invalid in ({}, {"expected.audience": "bootstrap"},
                     {"expected.audience": " ", "expected.azp": client},
-                    {"expected.audience": "bootstrap", "expected.azp": " "}):
+                    {"expected.audience": "bootstrap", "expected.azp": " "},
+                    {**policy["config"], "browser-session.enabled": "invalid"}):
         admin("POST", policy_path, 400, json={**policy, "config": invalid})
     admin("POST", scope_path + "/protocol-mappers/models", 400, json=policy)
     policy_id = admin("POST", policy_path, 201, json=policy).headers["Location"].rsplit("/", 1)[-1]
     admin("POST", policy_path, 400, json={**policy, "name": "Duplicate policy"})
 
-    def configure_policy(audience="bootstrap", azp=client):
+    def configure_policy(audience="bootstrap", azp=client, enabled=None):
+        config = {"expected.audience": audience, "expected.azp": azp}
+        if enabled is not None:
+            config["browser-session.enabled"] = enabled
         admin("PUT", policy_path + "/" + policy_id, 204, json={
-            **policy, "id": policy_id, "config": {"expected.audience": audience, "expected.azp": azp},
+            **policy, "id": policy_id, "config": config,
         })
 
     expect(init(issue(scope="openid")["access_token"]), 401, "invalid_token")
@@ -201,6 +208,16 @@ def check_sso(base, certificate, admin_password):
     expect(init(token, auth="mixed"), 400, "invalid_request")
     expect(init(token, client_secret="wrong"), 401, "invalid_client")
     expect(init(other_token, client_id=other_client), 403, "unauthorized_client")
+    # The mapper alone can enable a new client without editing client attributes.
+    other_path = clients[other_client] + "/protocol-mappers/models"
+    other_config = {**policy["config"], "expected.azp": other_client}
+    other_id = admin("POST", other_path, 201, json={**policy, "config": other_config}).headers["Location"].rsplit("/", 1)[-1]
+    expect(init(other_token, client_id=other_client), 403, "unauthorized_client")
+    admin("PUT", other_path + "/" + other_id, 204, json={
+        **policy, "id": other_id, "config": {**other_config, "browser-session.enabled": "true"},
+    })
+    other_grant = expect(init(other_token, client_id=other_client), 200).json()
+    expect(exchange(other_token, other_grant), 200)
     expect(init(other_token), 401, "invalid_token")
     expect(init(issue(grant_type="client_credentials")["access_token"]), 401, "invalid_token")
     expect(init(original["refresh_token"]), 401, "invalid_token")
@@ -300,6 +317,10 @@ def check_sso(base, certificate, admin_password):
     expect(redeem(pending, digest, headers={"Authorization": "Bearer unexpected"}), 400, "invalid_request")
     expect(redeem(pending, digest, headers={"Sec-Fetch-Site": "cross-site"}), 403, "access_denied")
     expect(redeem(pending, digest, headers={"Origin": "https://other.example.test"}), 403, "access_denied")
+    # Explicit Off overrides the legacy client attribute, even for a pending challenge.
+    configure_policy(enabled="false")
+    expect(init(token), 403, "unauthorized_client")
+    expect(redeem(pending, digest), 403, "unauthorized_client")
     configure_policy(audience="changed")
     expect(redeem(pending, digest), 401, "invalid_token")
     configure_policy()

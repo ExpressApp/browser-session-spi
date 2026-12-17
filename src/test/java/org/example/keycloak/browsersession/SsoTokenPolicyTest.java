@@ -2,6 +2,7 @@ package org.example.keycloak.browsersession;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.keycloak.common.VerificationException;
 import org.keycloak.models.ClientModel;
@@ -12,6 +13,7 @@ import org.keycloak.representations.AccessToken;
 import org.keycloak.util.JsonSerialization;
 
 import java.lang.reflect.Proxy;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -72,6 +74,24 @@ class SsoTokenPolicyTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "     ,      , false",
+            "     , true , true",
+            "true ,      , true",
+            "true , false, true",
+            "false, true , false",
+            "bad  , true , false"
+    })
+    void mapperSwitchOverridesLegacyAttribute(String enabled, String attribute, boolean expected) {
+        var config = new HashMap<>(CONFIG);
+        if (enabled != null) {
+            config.put(SsoTokenPolicy.ENABLED, enabled);
+        }
+        var client = clientWithAttribute(attribute, mapper("policy", config));
+        assertEquals(expected, SsoTokenPolicy.isEnabled(client));
+    }
+
     @Test
     void requiresExactlyOneDedicatedPolicy() throws Exception {
         var mapper = mapper("policy", CONFIG);
@@ -114,8 +134,15 @@ class SsoTokenPolicyTest {
     }
 
     private static ClientModel client(ProtocolMapperModel... mappers) {
+        return clientWithAttribute(null, mappers);
+    }
+
+    private static ClientModel clientWithAttribute(String enabled, ProtocolMapperModel... mappers) {
         return (ClientModel) Proxy.newProxyInstance(ClientModel.class.getClassLoader(), new Class<?>[]{ClientModel.class},
                 (proxy, method, args) -> {
+                    if (method.getName().equals("getAttribute") && SsoTokenPolicy.ENABLED.equals(args[0])) {
+                        return enabled;
+                    }
                     if (method.getName().equals("getProtocolMappersStream")) {
                         return List.of(mappers).stream();
                     }

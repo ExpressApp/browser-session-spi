@@ -43,7 +43,7 @@ final class SsoAuthorization {
     static boolean isAllowedClient(ClientModel client) {
         if (client == null || !client.isEnabled() || client.isPublicClient() || client.isBearerOnly()
                 || !OIDCLoginProtocol.LOGIN_PROTOCOL.equals(client.getProtocol())
-                || !"true".equalsIgnoreCase(client.getAttribute("browser-session.enabled"))) {
+                || !SsoTokenPolicy.isEnabled(client)) {
             return false;
         }
         String authenticator = client.getClientAuthenticatorType();

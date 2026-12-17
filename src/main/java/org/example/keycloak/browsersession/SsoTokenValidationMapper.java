@@ -33,13 +33,16 @@ public final class SsoTokenValidationMapper extends AbstractOIDCProtocolMapper {
 
     @Override
     public String getHelpText() {
-        return "Configure required aud and azp for Browser Session SSO on this client's dedicated scope. "
+        return "Enable Browser Session SSO and configure required aud and azp on this client's dedicated scope. "
                 + "This mapper only configures validation; it does not add or change token claims.";
     }
 
     @Override
     public List<ProviderConfigProperty> getConfigProperties() {
-        return List.of(new ProviderConfigProperty(SsoTokenPolicy.AUDIENCE, "Expected audience (aud)",
+        return List.of(new ProviderConfigProperty(SsoTokenPolicy.ENABLED, "Browser session enabled",
+                        "Allow this client to create browser sessions. This setting overrides the browser-session.enabled client attribute.",
+                        ProviderConfigProperty.BOOLEAN_TYPE, false),
+                new ProviderConfigProperty(SsoTokenPolicy.AUDIENCE, "Expected audience (aud)",
                         "Required SSO bootstrap audience. A token's aud must contain this exact value.",
                         ProviderConfigProperty.STRING_TYPE, "bootstrap"),
                 new ProviderConfigProperty(SsoTokenPolicy.AUTHORIZED_PARTY, "Allowed CTS client (azp)",

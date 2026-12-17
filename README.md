@@ -18,26 +18,60 @@ mvn clean verify
 
 1. Скопируйте JAR в каталог `providers/` установки Keycloak.
 2. Выполните `bin/kc.sh build` и запустите сервер. Для DPoP на Keycloak 24, 25 и 26.0–26.3 соберите сервер командой `bin/kc.sh build --features=dpop`. Начиная с 26.4 DPoP включён по умолчанию. [Поддержка DPoP в Keycloak 26.4](https://www.keycloak.org/2025/10/dpop-support-26-4)
-3. Включите **Client authentication** у OIDC-клиента CTS. Через Admin REST API добавьте `"browser-session.enabled": "true"` в его `attributes`, сохранив остальные атрибуты. Этот флаг разрешает клиенту использовать расширение; дополнительно обязательна настройка проверки токена ниже.
-4. Задайте ожидаемые `aud` и `azp` через административную панель, как описано ниже.
-5. Если браузер обращается к Keycloak с другого origin, добавьте этот origin в **Web origins** клиента. Браузер должен разрешать установку cookie Keycloak с этого origin.
+3. Включите **Client authentication** у OIDC-клиента CTS. В Admin Console откройте маппер **SSO token validation**, включите **Browser session enabled** и задайте `aud` и `azp` по [примеру для smartapp](#настройка-клиента-в-admin-console). Отдельный запрос к Admin REST API не требуется.
+
+   <details>
+   <summary>Пример для старого маппера без поля browser-session.enabled</summary>
+
+   Если в конфигурации маппера нет ключа `browser-session.enabled`, расширение читает одноимённый атрибут клиента. Пример для Bash с `curl` и `jq` получает конфигурацию клиента через [Keycloak Admin REST API](https://www.keycloak.org/docs-api/latest/rest-api/index.html#_clients), меняет только этот атрибут и отправляет обновлённую конфигурацию.
+
+   В `ADMIN_TOKEN` передайте access token с правами на чтение и изменение клиента. Для `CLIENT_UUID` используйте внутренний UUID клиента из адресной строки Admin Console при открытии его настроек. Он отличается от значения **Client ID**.
+
+   ```bash
+   KEYCLOAK_URL="https://keycloak.example.com"
+   REALM="example"
+   CLIENT_UUID="6c08403a-409a-4b20-a393-507e72629a04"
+   client_url="$KEYCLOAK_URL/admin/realms/$REALM/clients/$CLIENT_UUID"
+   auth="Authorization: Bearer $ADMIN_TOKEN"
+
+   client=$(curl -fsS -H "$auth" "$client_url") &&
+     updated=$(jq -e '.attributes["browser-session.enabled"] = "true"' <<< "$client") &&
+     curl -fsS -X PUT "$client_url" -H "$auth" -H 'Content-Type: application/json' \
+       --data-binary @- -w 'HTTP %{http_code}\n' <<< "$updated"
+   ```
+
+   При успешном обновлении Keycloak вернёт `HTTP 204` без тела ответа.
+
+   </details>
+
+4. Если браузер обращается к Keycloak с другого origin, добавьте этот origin в **Web origins** клиента. Браузер должен разрешать установку cookie Keycloak с этого origin.
 
 Challenge по умолчанию действует до 60 секунд и истекает вместе с access token, если токен истекает раньше. Срок в секундах настраивается параметром `--spi-realm-restapi-extension-sso-challenge-ttl=60` при запуске сервера.
 
+## Настройка клиента в Admin Console
+
+Пример для клиента с **Client ID** `smartapp` и ожидаемой аудиторией `bootstrap`.
+
+1. В нужном realm откройте **Clients → smartapp → Client scopes → smartapp-dedicated → Mappers**.
+2. Откройте существующий маппер типа **SSO token validation**. Для создания выберите **Configure a new mapper → SSO token validation**. Если в списке уже есть другие мапперы, выберите **Add mapper → By configuration → SSO token validation**.
+3. Заполните поля по таблице и нажмите **Save**.
+
+| Поле | Пример | Назначение |
+| --- | --- | --- |
+| **Name** | `SSO token validation` | Имя маппера в списке. |
+| **Browser session enabled** | **On** | Разрешает клиенту создавать браузерные сессии. По умолчанию **Off**. |
+| **Expected audience (aud)** | `bootstrap` | Обязательная аудитория access token. |
+| **Allowed CTS client (azp)** | `smartapp` | Точный `client_id` клиента, который аутентифицируется при вызове `/sso/init`. |
+
+Переключатель сохраняется в `config` маппера под ключом `browser-session.enabled`. Его значение имеет приоритет над одноимённым атрибутом клиента. **Off** блокирует `/sso/init` и обмен уже выданных challenge на `/sso/challenge` с ошибкой `403 unauthorized_client`. Изменения применяются без перезапуска Keycloak.
+
+При обновлении старого маппера без этого ключа продолжает действовать атрибут клиента. Если ключ отсутствует в обоих местах, доступ закрыт. При первом редактировании старого маппера явно выберите нужное положение переключателя перед сохранением.
+
 ## Настройка проверки aud и azp
-
-В административной панели Keycloak 24–26 откройте **Clients → клиент CTS → Client scopes → `<client-id>-dedicated` → Mappers → Configure a new mapper → SSO token validation**. Если в списке уже есть мапперы, сначала нажмите **Add mapper → By configuration**. Задайте имя и сохраните два обязательных поля:
-
-| Поле | Значение |
-| --- | --- |
-| **Expected audience (aud)** | Назначение SSO bootstrap, например `bootstrap`. Это значение предложено формой по умолчанию, но должно быть явно сохранено. |
-| **Allowed CTS client (azp)** | Точный `client_id` разрешённого клиента CTS. Он должен совпадать с клиентом, который аутентифицируется при вызове `/sso/init`. |
 
 Для каждого клиента нужна ровно одна такая настройка в его **dedicated** scope. Общие и optional client scopes не задают политику проверки. Маппер предоставляет стандартную форму административной панели и хранит параметры валидатора; он не изменяет claims выпускаемых токенов.
 
 На `/sso/init` и `/sso/challenge` расширение проверяет оба claims. Строка `aud` должна точно совпадать с настройкой; массив `aud` должен содержать это значение. `azp` должен точно совпадать с настройкой и `client_id` аутентифицированного клиента. Регистр значим. Отсутствующие claims, неподходящие значения, отсутствующая, неполная или дублирующаяся настройка приводят к `401 invalid_token`. Административная форма отклоняет пустые значения и вторую политику для того же клиента.
-
-Изменения применяются без перезапуска, включая уже выданные challenge: при обмене проверяется актуальная настройка. При обновлении расширения существующим клиентам с `browser-session.enabled=true` также нужно добавить эту настройку — одного флага больше недостаточно.
 
 Чтобы выпускать токены именно для bootstrap-сценария, создайте отдельный OIDC client scope, например `sso-bootstrap`. В его **Mappers** добавьте стандартный **Audience**: **Included Custom Audience** = `bootstrap` (или ваше ожидаемое значение), **Add to access token** = **On**. Подключите scope к клиенту CTS как **Optional** и запрашивайте `scope=openid sso-bootstrap` при получении bootstrap-токена. Для Authorization Code Flow scope передаётся в запросе авторизации. Обычный токен без нужного `aud` не подходит для SSO.
 
