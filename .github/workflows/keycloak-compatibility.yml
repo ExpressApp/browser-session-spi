@@ -1,0 +1,64 @@
+name: Keycloak compatibility
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - run: mvn -B clean verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-session-spi
+          path: target/browser-session-spi-0.1.0-SNAPSHOT.jar
+
+  compatibility:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - keycloak: '24.0.0'
+            java: '17'
+          - keycloak: '25.0.6'
+            java: '21'
+          - keycloak: '26.0.0'
+            java: '21'
+          - keycloak: '26.8.2'
+            java: '21'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser-session-spi
+          path: target
+      - run: python3 -m pip install requests cryptography
+      - name: Download Keycloak
+        env:
+          KEYCLOAK_VERSION: ${{ matrix.keycloak }}
+        run: |
+          curl -fLsS --retry 3 "https://repo.maven.apache.org/maven2/org/keycloak/keycloak-quarkus-dist/${KEYCLOAK_VERSION}/keycloak-quarkus-dist-${KEYCLOAK_VERSION}.tar.gz" -o keycloak.tar.gz
+          tar -xzf keycloak.tar.gz
+      - name: Check the same JAR on each Keycloak version
+        env:
+          KEYCLOAK_VERSION: ${{ matrix.keycloak }}
+        run: python3 tests/sso_compatibility.py "keycloak-${KEYCLOAK_VERSION}" target/browser-session-spi-0.1.0-SNAPSHOT.jar
