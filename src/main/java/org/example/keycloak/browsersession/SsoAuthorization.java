@@ -17,12 +17,15 @@ import org.keycloak.protocol.oidc.OIDCAdvancedConfigWrapper;
 import org.keycloak.protocol.oidc.OIDCLoginProtocol;
 import org.keycloak.protocol.oidc.TokenManager;
 import org.keycloak.representations.AccessToken;
+import org.keycloak.representations.JsonWebToken;
 import org.keycloak.representations.dpop.DPoP;
 import org.keycloak.services.Urls;
 import org.keycloak.services.managers.AuthenticationManager;
 import org.keycloak.services.managers.UserSessionCrossDCManager;
 import org.keycloak.services.util.DPoPUtil;
 import org.keycloak.util.TokenUtil;
+
+import java.util.Map;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 
@@ -49,16 +52,38 @@ final class SsoAuthorization {
 
     static AuthorizedSession verify(KeycloakSession session, ClientModel client, String type, String encodedToken)
             throws VerificationException {
-        KeycloakContext context = session.getContext();
-        RealmModel realm = context.getRealm();
         AccessToken token = session.tokens().decode(encodedToken, AccessToken.class);
         if (token == null || token.getId() == null || token.getIat() == null || token.getExp() == null
                 || token.getExp() <= Time.currentTime() || token.getSessionState() == null
                 || !type.equalsIgnoreCase(token.getType()) || !client.getClientId().equals(token.getIssuedFor())) {
             throw new VerificationException("Invalid access token");
         }
-        SsoTokenPolicy.forClient(client).verify(token);
+        SsoTokenPolicy policy = SsoTokenPolicy.forClient(client);
+        policy.verify(token);
+        UserSessionModel userSession = verifySession(session, client, token, token.getSessionState());
+        verifyTokenBinding(session, client, type, encodedToken, token);
+        return new AuthorizedSession(token, userSession, policy);
+    }
 
+    static UserSessionModel resume(KeycloakSession session, ClientModel client, Map<String, String> issued)
+            throws VerificationException {
+        SsoTokenPolicy policy = SsoTokenPolicy.forClient(client);
+        if (!policy.audience().equals(issued.get("aud")) || !policy.authorizedParty().equals(issued.get("azp"))
+                || !client.getClientId().equals(issued.get("azp")) || !Profile.isFeatureEnabled(Profile.Feature.DPOP)
+                || OIDCAdvancedConfigWrapper.fromClientModel(client).isUseMtlsHokToken()) {
+            throw new VerificationException("SSO policy changed");
+        }
+
+        // Only server-side metadata from the verified init request is used for revocation and time checks.
+        JsonWebToken claims = new JsonWebToken().id(issued.get("jti")).issuer(issued.get("iss"))
+                .iat(Long.valueOf(issued.get("iat"))).exp(Long.valueOf(issued.get("expiration")));
+        return verifySession(session, client, claims, issued.get("sid"));
+    }
+
+    private static UserSessionModel verifySession(KeycloakSession session, ClientModel client, JsonWebToken token,
+                                                   String sessionId) throws VerificationException {
+        KeycloakContext context = session.getContext();
+        RealmModel realm = context.getRealm();
         TokenVerifier.createWithoutSignature(token).withChecks(
                 TokenVerifier.IS_ACTIVE,
                 new TokenVerifier.RealmUrlCheck(Urls.realmIssuer(context.getUri().getBaseUri(), realm.getName())),
@@ -66,7 +91,7 @@ final class SsoAuthorization {
                 new TokenManager.TokenRevocationCheck(session)).verify();
 
         UserSessionModel userSession = new UserSessionCrossDCManager(session)
-                .getUserSessionWithClient(realm, token.getSessionState(), false, client.getId());
+                .getUserSessionWithClient(realm, sessionId, false, client.getId());
         if (!AuthenticationManager.isSessionValid(realm, userSession)
                 || userSession.getState() != UserSessionModel.State.LOGGED_IN
                 || token.isIssuedBeforeSessionStart(userSession.getStarted())) {
@@ -85,8 +110,7 @@ final class SsoAuthorization {
         }
         TokenVerifier.createWithoutSignature(token)
                 .withChecks(TokenManager.NotBeforeCheck.forModel(session, realm, user)).verify();
-        verifyTokenBinding(session, client, type, encodedToken, token);
-        return new AuthorizedSession(token, userSession);
+        return userSession;
     }
 
     private static boolean isClientSessionActive(RealmModel realm, ClientModel client, UserSessionModel userSession,
@@ -129,6 +153,10 @@ final class SsoAuthorization {
         }
     }
 
-    record AuthorizedSession(AccessToken token, UserSessionModel userSession) {
+    record AuthorizedSession(AccessToken token, UserSessionModel userSession, SsoTokenPolicy policy) {
+        Map<String, String> sessionNotes() {
+            return Map.of("sid", userSession.getId(), "jti", token.getId(), "iat", token.getIat().toString(),
+                    "iss", token.getIssuer(), "aud", policy.audience(), "azp", policy.authorizedParty());
+        }
     }
 }

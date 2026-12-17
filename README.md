@@ -1,6 +1,6 @@
 # Browser Session SPI
 
-REST-провайдер для Keycloak от **24.0.0** до **26.8.2** включительно. Сервер приложения получает одноразовый challenge по действующему access token пользователя, после чего браузер обменивает challenge и тот же токен на SSO-сессию Keycloak.
+REST-провайдер для Keycloak от **24.0.0** до **26.8.2** включительно. Сервер приложения получает одноразовый challenge по действующему access token пользователя. Браузер обменивает его на SSO-сессию Keycloak с помощью digest или исходного токена.
 
 Для поддерживаемых версий используется один JAR. В Keycloak **26.6.0–26.6.2** доступен сценарий `Bearer` с `client_secret_post`. В этих патчах сервер возвращает `401` на `client_secret_basic` ещё до вызова провайдера и выполняет предварительную проверку DPoP proof, поэтому обмен challenge с `DPoP` тоже отклоняется. Полный сценарий в ветке 26.6 работает начиная с **26.6.3**. [Регрессия Keycloak #49611](https://github.com/keycloak/keycloak/issues/49611) · [Исправление в 26.6.3](https://www.keycloak.org/2026/06/keycloak-2663-released)
 
@@ -50,7 +50,8 @@ Challenge по умолчанию действует до 60 секунд и и�
 | `client_id`, `client_secret` | Для `client_secret_post` передаются в форме. Для `client_secret_basic` передаются через `Authorization: Basic …`. |
 | `token` | Access token пользователя из того же realm с настроенными bootstrap `aud` и CTS `azp`, выданный аутентифицированному клиенту. |
 | `token_type` | `Bearer` или `DPoP`. Регистр значения не важен. |
-| `state` | Строка, которую браузер передаст при обмене challenge. |
+| `state` | Обязательная строка для сопоставления ответа на инициализацию. При обмене по digest в GET не передаётся. |
+| `verifier` | Необязательная строка только для DPoP. Включает обмен по digest. Допустимы 43–128 символов из набора `A-Z a-z 0-9 - . _ ~`. |
 
 Для DPoP получите привязанный access token через Authorization Code Flow с заголовком `DPoP` при обмене кода. Затем для `/sso/init` сформируйте отдельный proof для `POST` на этот URL. Proof содержит `ath` от переданного access token и подписывается ключом, к которому привязан токен. [Документация DPoP](https://www.keycloak.org/securing-apps/dpop)
 
@@ -66,6 +67,42 @@ Challenge по умолчанию действует до 60 секунд и и�
 
 ## Обмен challenge в браузере
 
+### DPoP с verifier
+
+Для каждого вызова `POST /sso/init` сгенерируйте новый `verifier`, например 32 случайных байта в Base64URL без дополнения. Передайте его в форме вместе с токеном, `token_type=DPoP` и `state`. Как и раньше, нужны аутентификация клиента и заголовок `DPoP` с proof для POST.
+
+После проверки клиента, токена и proof сервер атомарно резервирует `verifier` для одного challenge в пределах realm. При потере ответа на POST начните новую операцию с новым `verifier` и новым proof. Повторный вызов с тем же `verifier` вернёт `401 Unauthorized` и следующий JSON, даже если изменился `state` или токен.
+
+```json
+{
+  "error": "invalid_grant",
+  "error_description": "Verifier has already been used"
+}
+```
+
+Погашение или истечение challenge не снимает запрет на повторную инициализацию. Keycloak хранит отдельную отметку по хэшу от digest в `SingleUseObjectProvider`. Срок хранения равен большему из двух интервалов — оставшемуся времени жизни токена и настройке `SSO Session Max` realm на момент инициализации. После удаления отметки сервер не хранит историю использованных значений.
+
+Для вычисления `digest` используется формула [S256 из RFC 7636](https://datatracker.ietf.org/doc/html/rfc7636#section-4.2). Здесь порядок передачи значений отличается от стандартного PKCE. Сервер принимает исходный verifier при инициализации, затем браузер предъявляет его хэш.
+
+```text
+digest = BASE64URL(SHA256(ASCII(verifier)))   # без символов =
+GET /realms/{realm}/sso/challenge?challenge=<challenge>&digest=<digest>
+```
+
+Браузеру нужны только `challenge` и `digest`. Не передавайте `state`, `Authorization` и `DPoP`. Два режима обмена взаимоисключающие.
+
+```js
+const url = new URL(`realms/${encodeURIComponent(realm)}/sso/challenge`, keycloakUrl);
+url.search = new URLSearchParams({ challenge, digest });
+const response = await fetch(url, { credentials: "include", referrerPolicy: "no-referrer" });
+```
+
+**Оба параметра вместе дают право создать сессию.** Используйте HTTPS, исключите query string из журналов прокси, сервера и аналитики. Для запросов из другого origin используйте `fetch` с разрешённого Web origin. Межсайтовые переходы без `Origin`, отмеченные браузером как `cross-site` или `same-site`, отклоняются.
+
+В одноразовой записи Keycloak хранит идентификаторы клиента, сессии и токена, время, issuer и проверенные значения политики. Ключ записи привязан к realm и хэшу пары `challenge` и `digest`. Исходный токен и verifier в запись не попадают. При обмене проверяются активность сессии, отзыв токена и политика клиента. Неверный digest не погашает challenge. После успешного обмена повторный запрос вернёт `400 invalid_grant`.
+
+### Обмен без verifier
+
 `GET /realms/{realm}/sso/challenge` принимает `state` и `challenge` в query string, а в `Authorization` передаётся тот же access token со схемой `Bearer` или `DPoP`. Для DPoP нужен новый proof для `GET` на URL `/sso/challenge` без query string.
 
 ```js
@@ -80,7 +117,7 @@ const response = await fetch(url, {
 
 В примере `keycloakUrl` — базовый URL установки Keycloak с завершающим `/`. При `200 OK` браузер получает штатные `KEYCLOAK_IDENTITY` и `KEYCLOAK_SESSION` и дополнительную `HttpOnly` cookie `KC_SSO_SESSION` с ID новой сессии пользователя. На HTTPS у `KC_SSO_SESSION` также установлены `Secure` и `SameSite=None`. Новый сеанс имеет собственный жизненный цикл Keycloak и сохраняет время исходной аутентификации.
 
-Ошибки содержат JSON с полем `error`. `400 invalid_grant` означает, что challenge истёк, уже был погашен или не совпал с токеном и `state`. `401` возвращается при ошибке проверки секретного ключа клиента или токена. `403` возвращается, когда у клиента или origin нет доступа к операции либо realm требует HTTPS.
+Ошибки содержат JSON с полем `error`. При повторном использовании `verifier` на `POST /sso/init` сервер возвращает `401 invalid_grant` с полем `error_description`. На `GET /sso/challenge` ответ `400 invalid_grant` означает, что challenge истёк, уже был погашен или не совпал с digest либо с токеном и `state`. Ошибки проверки секретного ключа клиента или токена также возвращают `401`. Код `403` означает, что у клиента или origin нет доступа к операции либо realm требует HTTPS.
 
 ## Проверка совместимости
 

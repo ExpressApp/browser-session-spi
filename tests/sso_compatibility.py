@@ -259,11 +259,92 @@ def check_sso(base, certificate, admin_password):
     bound_grant = expect(init(bound_token, token_type="DPoP", key=signer), 200).json()
     expect(exchange(bound_token, bound_grant, token_type="DPoP", headers=fresh), 401, "invalid_token")
 
+    # RFC 7636 Appendix B. The browser receives no token and needs no DPoP key.
+    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    digest = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+    def init_digest(value, **fields):
+        return init(bound_token, token_type="DPoP", key=signer, verifier=value, **fields)
+
+    def expect_used_verifier(response):
+        expect(response, 401, "invalid_grant")
+        assert response.headers["Content-Type"].split(";")[0] == "application/json"
+        assert response.headers["WWW-Authenticate"] == 'Basic realm="sso"'
+        assert response.json() == {"error": "invalid_grant", "error_description": "Verifier has already been used"}
+
+    def verifier_pair():
+        value = secrets.token_urlsafe(32)
+        return value, encode(sha256(value.encode("ascii")).digest())
+
+    def redeem(grant, value, browser=None, **options):
+        return request("GET", challenge_path, browser=browser,
+                       params={"challenge": grant["challenge"], "digest": value}, **options)
+
+    expect(init(token, verifier=verifier), 400, "invalid_request")
+    expect(init(bound_token, token_type="DPoP", verifier=verifier), 401, "invalid_token")
+    for invalid in ("", "a" * 42, "a" * 129, "a" * 42 + "!", [verifier, verifier]):
+        expect(init_digest(invalid), 400, "invalid_request")
+    expiring_verifier, expiring_hash = verifier_pair()
+    expiring_digest = expect(init_digest(expiring_verifier), 200).json()
+    expiry = max(expiry, time.monotonic() + expiring_digest["expires_in"])
+    pending = expect(init_digest(verifier), 200).json()
+    expect_used_verifier(init_digest(verifier, state="other"))
+    assert set(pending) == {"state", "challenge", "expires_in"} and pending["state"] == state
+    expect(redeem(bound_grant, digest), 400, "invalid_grant")
+    expect(exchange(bound_token, pending, token_type="DPoP", headers={
+        "DPoP": proof(signer, "GET", base + challenge_path, bound_token),
+    }), 400, "invalid_grant")
+    for invalid in (None, "", digest + "=", [digest, digest]):
+        expect(redeem(pending, invalid), 400, "invalid_request")
+    expect(redeem(pending, verifier), 400, "invalid_grant")
+    expect(redeem(pending, digest, headers={"Authorization": "Bearer unexpected"}), 400, "invalid_request")
+    expect(redeem(pending, digest, headers={"Sec-Fetch-Site": "cross-site"}), 403, "access_denied")
+    expect(redeem(pending, digest, headers={"Origin": "https://other.example.test"}), 403, "access_denied")
+    configure_policy(audience="changed")
+    expect(redeem(pending, digest), 401, "invalid_token")
+    configure_policy()
+    with requests.Session() as browser:
+        result = expect(redeem(pending, digest, browser=browser, headers={
+            "Origin": origin, "Sec-Fetch-Site": "cross-site",
+        }), 200)
+        assert result.headers["Access-Control-Allow-Origin"] == origin
+        assert result.headers["Cache-Control"] == "no-store"
+        assert session_id(authorize(browser)) == result.cookies["KC_SSO_SESSION"] != session_id(dpop)
+        another = authorize(browser, headers={"DPoP": proof(signer, "POST", base + oidc + "/token")})
+        assert another["access_token"] != bound_token
+        expect_used_verifier(init(another["access_token"], token_type="DPoP", key=signer, verifier=verifier))
+    expect(redeem(pending, digest), 400, "invalid_grant")
+    expect_used_verifier(init_digest(verifier))
+
+    random_verifier, random_digest = verifier_pair()
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        attempts = list(workers.map(init_digest, [random_verifier] * 8))
+    assert sorted(r.status_code for r in attempts) == [200] + [401] * 7
+    for response in attempts:
+        if response.status_code == 401:
+            expect_used_verifier(response)
+    race = next(r.json() for r in attempts if r.status_code == 200)
+    expect(redeem(race, digest), 400, "invalid_grant")
+    before = len(admin("GET", user_path + "/sessions", 200).json())
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        results = list(workers.map(lambda _: redeem(race, random_digest), range(8)))
+    assert sorted(r.status_code for r in results) == [200] + [400] * 7
+    for response in results:
+        if response.status_code == 400:
+            expect(response, 400, "invalid_grant")
+            assert "KC_SSO_SESSION" not in response.cookies
+    assert len(admin("GET", user_path + "/sessions", 200).json()) == before + 1
+
     time.sleep(max(0, expiry - time.monotonic()))
+    expect(redeem(expiring_digest, expiring_hash), 400, "invalid_grant")
+    expect_used_verifier(init_digest(expiring_verifier))
     expect(exchange(token, expiring_grant), 400, "invalid_grant")
     stale_token = issue()["access_token"]
     stale = expect(init(stale_token), 200).json()
+    stale_verifier, stale_hash = verifier_pair()
+    stale_digest = expect(init_digest(stale_verifier), 200).json()
     admin("POST", user_path + "/logout", 204)
+    expect(redeem(stale_digest, stale_hash), 401, "invalid_token")
     expect(exchange(stale_token, stale), 401, "invalid_token")
     expect(init(stale_token), 401, "invalid_token")
 
@@ -325,7 +406,7 @@ def run(distribution, artifact, scratch):
             log.seek(0)
             print(log.read())
             raise
-    print(f"Keycloak {version}: admin aud/azp policy, client authentication, browser SSO, CORS, DPoP, replay, TTL and logout passed")
+    print(f"Keycloak {version}: admin aud/azp policy, client authentication, browser SSO, CORS, DPoP, S256, replay, TTL and logout passed")
 
 
 if __name__ == "__main__":

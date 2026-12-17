@@ -33,10 +33,13 @@ import org.keycloak.models.UserModel;
 import org.keycloak.models.UserSessionModel;
 import org.keycloak.protocol.oidc.utils.AuthorizeClientUtil;
 import org.keycloak.protocol.oidc.utils.WebOriginsUtils;
+import org.keycloak.representations.idm.OAuth2ErrorRepresentation;
 import org.keycloak.services.managers.AuthenticationManager;
 import org.keycloak.services.managers.UserSessionManager;
+import org.keycloak.services.util.DPoPUtil;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -49,7 +52,8 @@ public final class SsoResource {
     private static final String CLIENT = "client";
     private static final String EXPIRATION = "expiration";
     private static final String ORIGIN = "Origin";
-    private static final Pattern CHALLENGE_FORMAT = Pattern.compile("[A-Za-z0-9_-]{43}");
+    private static final Pattern BASE64URL_256 = Pattern.compile("[A-Za-z0-9_-]{43}");
+    private static final Pattern VERIFIER_FORMAT = Pattern.compile("[A-Za-z0-9._~-]{43,128}");
 
     private final KeycloakSession session;
     private final KeycloakContext context;
@@ -73,9 +77,13 @@ public final class SsoResource {
             throw error(400, "invalid_request", null);
         }
         String state = singleValue(form.get("state"));
+        String verifier = singleValue(form.get("verifier"));
         String token = singleValue(form.get("token"));
         String type = SsoAuthorization.tokenType(singleValue(form.get("token_type")));
         if (state == null || token == null || token.isBlank() || type == null) {
+            throw error(400, "invalid_request", null);
+        }
+        if (verifier != null && (!DPoPUtil.DPOP_SCHEME.equals(type) || !VERIFIER_FORMAT.matcher(verifier).matches())) {
             throw error(400, "invalid_request", null);
         }
 
@@ -84,14 +92,31 @@ public final class SsoResource {
         SsoAuthorization.AuthorizedSession authorization = verifyToken(client, type, token);
 
         int now = Time.currentTime();
-        long expiresIn = Math.min(challengeTtl, authorization.token().getExp() - now);
+        long tokenTtl = authorization.token().getExp() - now;
+        long expiresIn = Math.min(challengeTtl, tokenTtl);
         if (expiresIn <= 0) {
             throw error(401, "invalid_token", type + " error=\"invalid_token\"");
         }
         String challenge = Base64Url.encode(SecretGenerator.getInstance().randomBytes(32));
-        String key = challengeKey(challenge, state, type, token);
-        session.singleUseObjects().put(key, expiresIn,
-                Map.of(CLIENT, client.getId(), EXPIRATION, Long.toString(now + expiresIn)));
+        Map<String, String> notes = new HashMap<>();
+        notes.put(CLIENT, client.getId());
+        notes.put(EXPIRATION, Long.toString(now + expiresIn));
+        SingleUseObjectProvider challenges = session.singleUseObjects();
+        String key;
+        if (verifier == null) {
+            key = challengeKey(challenge, state, type, token);
+        } else {
+            String verifierDigest = digest(verifier);
+            // Reserve once per realm, even across token rotation. Never release on challenge redemption.
+            String usedKey = "browser-session:" + realm.getId() + ":used-verifier:" + digest(verifierDigest);
+            long replayWindow = Math.max(tokenTtl, realm.getSsoSessionMaxLifespan());
+            if (!challenges.putIfAbsent(usedKey, replayWindow)) {
+                throw error(401, "invalid_grant", "Verifier has already been used", "Basic realm=\"sso\"");
+            }
+            key = digestKey(challenge, verifierDigest);
+            notes.putAll(authorization.sessionNotes());
+        }
+        challenges.put(key, expiresIn, notes);
         event.session(authorization.userSession()).success();
         return Response.ok(Map.of("challenge", challenge, "expires_in", expiresIn, "state", state)).build();
     }
@@ -125,9 +150,30 @@ public final class SsoResource {
         }
 
         MultivaluedMap<String, String> query = context.getUri().getQueryParameters();
-        String state = singleValue(query.get("state"));
         String challenge = singleValue(query.get("challenge"));
-        if (state == null || challenge == null || !CHALLENGE_FORMAT.matcher(challenge).matches()) {
+        if (challenge == null || !BASE64URL_256.matcher(challenge).matches()) {
+            throw error(400, "invalid_request", null);
+        }
+        String digest = singleValue(query.get("digest"));
+        if (digest != null) {
+            HttpHeaders headers = context.getHttpRequest().getHttpHeaders();
+            if (query.size() != 2 || !BASE64URL_256.matcher(digest).matches()
+                    || singleValue(headers.getRequestHeader(HttpHeaders.AUTHORIZATION)) != null
+                    || singleValue(headers.getRequestHeader("DPoP")) != null) {
+                throw error(400, "invalid_request", null);
+            }
+            // Cross-origin navigations and embeds can omit Origin. Only accept cross-origin fetches
+            // whose Origin can be checked against this client's Web Origins in redeem().
+            String site = singleValue(headers.getRequestHeader("Sec-Fetch-Site"));
+            if (("cross-site".equals(site) || "same-site".equals(site)) && requestOrigin() == null) {
+                throw error(403, "access_denied", null);
+            }
+            return redeem(digestKey(challenge, digest),
+                    (client, issued) -> SsoAuthorization.resume(session, client, issued));
+        }
+
+        String state = singleValue(query.get("state"));
+        if (state == null) {
             throw error(400, "invalid_request", null);
         }
         String header = singleValue(context.getHttpRequest().getHttpHeaders().getRequestHeader(HttpHeaders.AUTHORIZATION));
@@ -137,9 +183,17 @@ public final class SsoResource {
             throw error(401, "invalid_token", "Bearer, DPoP");
         }
         String token = credentials[1];
+        return redeem(challengeKey(challenge, state, type, token),
+                (client, issued) -> verifyToken(client, type, token).userSession());
+    }
 
+    @FunctionalInterface
+    private interface SessionResolver {
+        UserSessionModel resolve(ClientModel client, Map<String, String> issued) throws VerificationException;
+    }
+
+    private Response redeem(String key, SessionResolver resolver) {
         SingleUseObjectProvider challenges = session.singleUseObjects();
-        String key = challengeKey(challenge, state, type, token);
         Map<String, String> issued = challenges.get(key);
         if (isExpired(issued)) {
             throw error(400, "invalid_grant", null);
@@ -150,13 +204,18 @@ public final class SsoResource {
         }
         context.setClient(client);
         allowBrowserOrigin(client);
-        SsoAuthorization.AuthorizedSession authorization = verifyToken(client, type, token);
+        UserSessionModel source;
+        try {
+            source = resolver.resolve(client, issued);
+        } catch (VerificationException exception) {
+            throw error(401, "invalid_token", null);
+        }
 
         // Only the request that removes the challenge may create a session, including on a clustered server.
         if (isExpired(challenges.remove(key))) {
             throw error(400, "invalid_grant", null);
         }
-        createBrowserSession(client, authorization.userSession());
+        createBrowserSession(client, source);
         return Response.ok(Map.of(), MediaType.APPLICATION_JSON_TYPE).build();
     }
 
@@ -256,6 +315,10 @@ public final class SsoResource {
         return new EventBuilder(realm, session, context.getConnection()).event(type);
     }
 
+    private String digestKey(String challenge, String digest) {
+        return "browser-session:" + realm.getId() + ":S256:" + digest(challenge + ':' + digest);
+    }
+
     private String challengeKey(String challenge, String state, String type, String token) {
         return "browser-session:" + realm.getId() + ":" + digest(challenge + ':' + digest(state) + ':' + type + ':' + digest(token));
     }
@@ -279,8 +342,12 @@ public final class SsoResource {
     }
 
     private static WebApplicationException error(int status, String code, String authenticationChallenge) {
+        return error(status, code, null, authenticationChallenge);
+    }
+
+    private static WebApplicationException error(int status, String code, String description, String authenticationChallenge) {
         Response.ResponseBuilder response = Response.status(status).type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(Map.of("error", code));
+                .entity(description == null ? Map.of("error", code) : new OAuth2ErrorRepresentation(code, description));
         if (authenticationChallenge != null) {
             response.header(HttpHeaders.WWW_AUTHENTICATE, authenticationChallenge);
         }
